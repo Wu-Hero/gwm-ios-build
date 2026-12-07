@@ -64,7 +64,7 @@ jobs:
       - name: Prepare pinned toolchains
         run: |
           set -euo pipefail
-          mkdir -p .tmp .toolchain/home .cache/config .cache/cocoapods .cache/gem-specs .pub-cache
+          mkdir -p .tmp src/.tmp .toolchain/home .cache/config .cache/cocoapods .cache/gem-specs .pub-cache
           git clone --depth 1 --branch 3.50.0 https://github.com/flutter/flutter.git .toolchain/flutter
           echo "$GITHUB_WORKSPACE/.toolchain/flutter/bin" >> "$GITHUB_PATH"
           gem install cocoapods -v 1.16.2 --install-dir "$GEM_HOME" --no-document
