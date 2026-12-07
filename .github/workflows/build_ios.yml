@@ -1,0 +1,124 @@
+name: Build iOS IPA (private source)
+
+# Public CI shell: contains no application source. It checks out a private
+# repository with a token stored as an encrypted secret, builds an unsigned
+# IPA, and uploads it to this repository's own workflow run.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Private repository branch, tag or commit SHA'
+        required: true
+        default: 'build/widget-unknown-and-record-src-20261207-1107'
+      full_checks:
+        description: 'Also run the full Flutter test suite (slower)'
+        type: choice
+        default: 'no'
+        options:
+          - 'no'
+          - 'yes'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ipa-${{ inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  PUB_HOSTED_URL: https://pub.flutter-io.cn
+  FLUTTER_SUPPRESS_ANALYTICS: 'true'
+  DART_SUPPRESS_ANALYTICS: 'true'
+  COCOAPODS_DISABLE_STATS: 'true'
+  PYTHONDONTWRITEBYTECODE: '1'
+  PUB_CACHE: ${{ github.workspace }}/.pub-cache
+  GEM_HOME: ${{ github.workspace }}/.toolchain/gems
+  GEM_PATH: ${{ github.workspace }}/.toolchain/gems
+  CP_HOME_DIR: ${{ github.workspace }}/.cache/cocoapods
+  XDG_CACHE_HOME: ${{ github.workspace }}/.cache
+  XDG_CONFIG_HOME: ${{ github.workspace }}/.cache/config
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    timeout-minutes: 50
+    steps:
+      - name: Checkout private source with token
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SOURCE_REPOSITORY }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          path: src
+          persist-credentials: false
+
+      - name: Prepare pinned toolchains
+        run: |
+          set -euo pipefail
+          mkdir -p .tmp .toolchain/home .cache/config .cache/cocoapods .pub-cache
+          git clone --depth 1 --branch 3.50.0 https://github.com/flutter/flutter.git .toolchain/flutter
+          echo "$GITHUB_WORKSPACE/.toolchain/flutter/bin" >> "$GITHUB_PATH"
+          gem install cocoapods -v 1.16.2 --install-dir "$GEM_HOME" --no-document
+          echo "$GEM_HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Resolve locked Flutter dependencies
+        working-directory: src/app
+        run: |
+          set -euo pipefail
+          flutter --version
+          xcodebuild -version
+          test "$(pod --version)" = '1.16.2'
+          flutter config --no-enable-swift-package-manager
+          flutter pub get --enforce-lockfile
+          git -C "$GITHUB_WORKSPACE/src" diff --exit-code -- app/pubspec.lock
+          flutter precache --ios
+          flutter build ios --config-only --release --no-codesign --no-pub
+
+      - name: Install only the committed CocoaPods resolution
+        working-directory: src/app/ios
+        run: |
+          set -euo pipefail
+          pod install --deployment
+          git -C "$GITHUB_WORKSPACE/src" diff --exit-code HEAD -- app/ios/Podfile.lock
+          cmp Podfile.lock Pods/Manifest.lock
+
+      - name: Flutter analyze
+        working-directory: src/app
+        run: flutter analyze --no-pub --no-fatal-infos
+
+      - name: Full Flutter test suite (optional)
+        if: inputs.full_checks == 'yes'
+        working-directory: src/app
+        run: flutter test --no-pub --reporter expanded
+
+      - name: Build unsigned IPA with required widget extension
+        working-directory: src
+        run: bash tools/deploy_ios.sh --no-codesign --no-pub
+
+      - name: Verify IPA
+        working-directory: src
+        run: |
+          set -euo pipefail
+          python3 tools/verify_artifact.py ipa/*.ipa
+          sha256sum ipa/*.ipa | tee ipa/SHA256SUMS.txt
+          unzip -l ipa/*.ipa | grep -E 'Payload/Runner.app/PlugIns/CarKeyWidgetExtension.appex/CarKeyWidgetExtension|Payload/Runner.app/App.framework/App$'
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: gwm-carkey-ios
+          path: |
+            src/ipa/*.ipa
+            src/ipa/SHA256SUMS.txt
+          retention-days: 1
+
+      - name: Upload build evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-evidence
+          path: |
+            src/app/ios/Podfile.lock
+            src/ipa/SHA256SUMS.txt
+          if-no-files-found: ignore
+          retention-days: 1
