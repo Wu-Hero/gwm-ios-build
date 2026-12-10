@@ -1,22 +1,16 @@
 name: Build iOS IPA (private source)
 
-# Public CI shell: contains no application source. It checks out a private
-# repository with a token stored as an encrypted secret, builds an unsigned
-# IPA, and uploads it to this repository's own workflow run.
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Private repository branch, tag or commit SHA'
+        description: 'Private source branch, tag or commit SHA'
         required: true
-        default: 'build/widget-unknown-and-record-src-20261207-1107'
       full_checks:
-        description: 'Also run the full Flutter test suite (slower)'
+        description: 'Run Flutter and native simulator tests'
         type: choice
-        default: 'no'
-        options:
-          - 'no'
-          - 'yes'
+        default: 'yes'
+        options: ['no', 'yes']
 
 permissions:
   contents: read
@@ -26,6 +20,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
   PUB_HOSTED_URL: https://pub.flutter-io.cn
   FLUTTER_SUPPRESS_ANALYTICS: 'true'
   DART_SUPPRESS_ANALYTICS: 'true'
@@ -34,9 +29,13 @@ env:
   PUB_CACHE: ${{ github.workspace }}/.pub-cache
   GEM_HOME: ${{ github.workspace }}/.toolchain/gems
   GEM_PATH: ${{ github.workspace }}/.toolchain/gems
+  GEM_SPEC_CACHE: ${{ github.workspace }}/.cache/gem-specs
   CP_HOME_DIR: ${{ github.workspace }}/.cache/cocoapods
   XDG_CACHE_HOME: ${{ github.workspace }}/.cache
   XDG_CONFIG_HOME: ${{ github.workspace }}/.cache/config
+  TEMP: ${{ github.workspace }}/.tmp
+  TMP: ${{ github.workspace }}/.tmp
+  TMPDIR: ${{ github.workspace }}/.tmp
 
 jobs:
   build-ios:
@@ -52,10 +51,21 @@ jobs:
           path: src
           persist-credentials: false
 
+      - name: Require committed dependency locks and record source
+        working-directory: src
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/evidence"
+          git cat-file -e HEAD:app/ios/Podfile.lock
+          test -s app/ios/Podfile.lock
+          git diff --exit-code HEAD -- app/pubspec.lock app/ios/Podfile.lock
+          git rev-parse HEAD | tee "$GITHUB_WORKSPACE/evidence/source-sha.txt"
+          git ls-tree -r --full-tree HEAD > "$GITHUB_WORKSPACE/evidence/source-tree.txt"
+
       - name: Prepare pinned toolchains
         run: |
           set -euo pipefail
-          mkdir -p .tmp .toolchain/home .cache/config .cache/cocoapods .pub-cache
+          mkdir -p .tmp src/.tmp .toolchain/home .cache/config .cache/cocoapods .cache/gem-specs .pub-cache
           git clone --depth 1 --branch 3.50.0 https://github.com/flutter/flutter.git .toolchain/flutter
           echo "$GITHUB_WORKSPACE/.toolchain/flutter/bin" >> "$GITHUB_PATH"
           gem install cocoapods -v 1.16.2 --install-dir "$GEM_HOME" --no-document
@@ -84,24 +94,38 @@ jobs:
 
       - name: Flutter analyze
         working-directory: src/app
-        run: flutter analyze --no-pub --no-fatal-infos
+        run: |
+          set -euo pipefail
+          flutter analyze --no-pub --no-fatal-infos | tee "$GITHUB_WORKSPACE/evidence/flutter-analyze.log"
 
-      - name: Full Flutter test suite (optional)
+      - name: Full Flutter tests with suite attribution
         if: inputs.full_checks == 'yes'
         working-directory: src/app
-        run: flutter test --no-pub --reporter expanded
+        run: |
+          set -euo pipefail
+          flutter test --no-pub --concurrency=1 --reporter json | tee "$GITHUB_WORKSPACE/evidence/flutter-tests.jsonl"
+
+      - name: Build simulator app and run actual RunnerTests
+        if: inputs.full_checks == 'yes'
+        run: |
+          set -euo pipefail
+          (cd src/app && flutter build ios --simulator --debug --no-codesign --no-pub)
+          SIMULATOR_ID=$(xcrun simctl list devices available --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(v["udid"] for vs in d["devices"].values() for v in vs if v["name"].startswith("iPhone")))')
+          xcodebuild -workspace src/app/ios/Runner.xcworkspace -scheme Runner -configuration Debug -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -derivedDataPath "$GITHUB_WORKSPACE/.tmp/ios-derived" -resultBundlePath "$GITHUB_WORKSPACE/.tmp/RunnerTests.xcresult" CODE_SIGNING_ALLOWED=NO test | tee "$GITHUB_WORKSPACE/evidence/xcodebuild-tests.log"
 
       - name: Build unsigned IPA with required widget extension
         working-directory: src
         run: bash tools/deploy_ios.sh --no-codesign --no-pub
 
-      - name: Verify IPA
+      - name: Verify IPA and unchanged dependency locks
         working-directory: src
         run: |
           set -euo pipefail
           python3 tools/verify_artifact.py ipa/*.ipa
+          git diff --exit-code HEAD -- app/pubspec.lock app/ios/Podfile.lock
+          cmp app/ios/Podfile.lock app/ios/Pods/Manifest.lock
           sha256sum ipa/*.ipa | tee ipa/SHA256SUMS.txt
-          unzip -l ipa/*.ipa | grep -E 'Payload/Runner.app/PlugIns/CarKeyWidgetExtension.appex/CarKeyWidgetExtension|Payload/Runner.app/App.framework/App$'
+          unzip -l ipa/*.ipa | grep -E 'Payload/Runner.app/PlugIns/CarKeyWidgetExtension.appex/CarKeyWidgetExtension|Frameworks/App.framework/App$'
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
@@ -112,13 +136,24 @@ jobs:
             src/ipa/SHA256SUMS.txt
           retention-days: 1
 
+      - name: Preserve genuine native test result bundle
+        if: always()
+        run: |
+          mkdir -p evidence
+          if [ -d .tmp/RunnerTests.xcresult ]; then
+            xcrun xcresulttool get test-results summary --path "$GITHUB_WORKSPACE/.tmp/RunnerTests.xcresult" > evidence/RunnerTests-summary.json
+            xcrun xcresulttool get object --legacy --format json --path "$GITHUB_WORKSPACE/.tmp/RunnerTests.xcresult" > evidence/RunnerTests-result.json
+            ditto -c -k --keepParent .tmp/RunnerTests.xcresult evidence/RunnerTests.xcresult.zip
+          fi
+
       - name: Upload build evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-evidence
+          name: ios-quality-evidence
           path: |
+            evidence/
             src/app/ios/Podfile.lock
             src/ipa/SHA256SUMS.txt
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 1
